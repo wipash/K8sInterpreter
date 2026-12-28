@@ -45,6 +45,8 @@ Request → Acquire from Pool → Execute via Sidecar → Destroy → (Backgroun
          Total: ~100-200ms
 ```
 
+If a health check removes a queued pod, the pool skips its entry and waits for the next warm pod within the original acquisition timeout.
+
 **Configuration:**
 
 ```bash

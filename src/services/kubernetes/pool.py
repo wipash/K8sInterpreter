@@ -390,22 +390,39 @@ class PodPool:
         Returns:
             PodHandle if a pod was acquired, None otherwise
         """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         try:
-            pod_uid = await asyncio.wait_for(
-                self._available.get(),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
-            logger.warning(
-                "Timeout acquiring pod from pool",
-                language=self.language,
-                session_id=session_id[:12],
-            )
-            return None
+            async with asyncio.timeout_at(deadline):
+                # A non-empty queue may not yield control to the timeout callback.
+                while loop.time() < deadline:
+                    pod_uid = await self._available.get()
+                    try:
+                        handle = await self._claim_pod(pod_uid, session_id)
+                    except asyncio.CancelledError:
+                        # A timeout or cancellation while waiting for the lock
+                        # must not strand a warm pod outside the queue.
+                        self._available.put_nowait(pod_uid)
+                        raise
+                    if handle is not None:
+                        return handle
+        except TimeoutError:
+            pass
 
+        logger.warning(
+            "Timeout acquiring pod from pool",
+            language=self.language,
+            session_id=session_id[:12],
+        )
+        return None
+
+    async def _claim_pod(self, pod_uid: str, session_id: str) -> PodHandle | None:
+        """Claim a queued pod only if it is still warm and unassigned."""
         async with self._lock:
+            # Health checks can remove a pod after its UID was queued.
             pooled_pod = self._pods.get(pod_uid)
-            if not pooled_pod:
+            if pooled_pod is None or not pooled_pod.is_available:
+                logger.debug("Skipping stale pod pool entry", pod_uid=pod_uid)
                 return None
 
             pooled_pod.acquired = True
